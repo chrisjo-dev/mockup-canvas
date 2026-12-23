@@ -150,6 +150,9 @@
       pointer-events: none; z-index: 5; width: 0; height: 0;
     }
     #arrow-svg.hidden { display: none; }
+    /* Line and label size follow the zoom (set when the view rests) so arrows stay readable when zoomed out */
+    #arrow-svg path { stroke-width: var(--arrow-w, 3); }
+    #arrow-svg.far text { display: none; }
 
     /* Toolbar */
     #toolbar {
@@ -550,6 +553,7 @@
   function settle() {
     moving = false;
     scalePins();
+    scaleArrows();
     if (layerScale && layerScale !== sc) { cvs.classList.remove('layer'); layerScale = 0; }
     visDirty = true;
     schedule();
@@ -1258,6 +1262,12 @@
     // a canvas reload (live reload, another tab) during a drag keeps the area being drawn
     if (pinDrag && pinDrag.file === r.file && pinDrag.area) { layer.appendChild(pinDrag.area); layer.appendChild(pinDrag.dim); }
   }
+  // Lines stay at least 1.5 px on screen when zoomed out. Labels keep their size and are hidden once
+  // they would be under 9 px on screen, where they only covered the boards.
+  function scaleArrows() {
+    arrowSvg.style.setProperty('--arrow-w', Math.max(3, 1.2 / sc));
+    arrowSvg.classList.toggle('far', 14 * sc < 9);
+  }
   function scalePins() {   // when the view rests: markers back to 24 px on screen
     for (const r of Object.values(recs)) if (r.pins) r.pins.style.setProperty('--ps', String(1 / sc));
   }
@@ -1498,34 +1508,86 @@
   window.addEventListener('mousedown', () => { if (!pinPop.hidden) closePin(); });
 
   // ── Render arrows ────────────────────────────────────────────────────────
-  function arrowGeometry(lnk, boards, all) {
+  // Which edges an arrow leaves and enters. Boards that share a row (overlap vertically) are joined side to side;
+  // a forward arrow that would cut through boards in between goes over the row instead, a backward one under it.
+  // Boards on different rows are joined bottom to top, so arrows never run diagonally through a row.
+  function arrowRoute(lnk, boards, all) {
+    const fb = boards[lnk.from], tb = boards[lnk.to];
+    const sameRow = tb.y < fb.y + fb.h && tb.y + tb.h > fb.y;
+    if (sameRow && tb.x >= fb.x + fb.w) {
+      const y1 = Math.min(fb.y + fb.h / 2, tb.y + tb.h / 2), y2 = Math.max(fb.y + fb.h / 2, tb.y + tb.h / 2);
+      const blocked = all.some(b => b !== fb && b !== tb && b.x < tb.x && b.x + b.w > fb.x + fb.w &&
+                                    b.y < y2 + 40 && b.y + b.h > y1 - 40);
+      return blocked ? { kind: 'over', from: 't', to: 't' } : { kind: 'fwd', from: 'r', to: 'l' };
+    }
+    if (sameRow) return { kind: 'under', from: 'b', to: 'b' };
+    return tb.y >= fb.y + fb.h ? { kind: 'down', from: 'b', to: 't' } : { kind: 'up', from: 't', to: 'b' };
+  }
+
+  // Spread arrows that share one board edge so they do not sit on top of each other.
+  // Ports are ordered by where the other end is, which keeps neighbouring arrows from crossing.
+  function arrowPorts(links, boards, all) {
+    const routes = links.map(l => arrowRoute(l, boards, all));
+    const groups = new Map();
+    const add = (file, side, i, other) => {
+      const k = file + '|' + side;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push({ i, end: side === 'l' || side === 'r' ? other.y + other.h / 2 : other.x + other.w / 2 });
+    };
+    links.forEach((l, i) => {
+      add(l.from, routes[i].from, i, boards[l.to]);
+      add(l.to, routes[i].to, i, boards[l.from]);
+    });
+    const offFrom = new Array(links.length).fill(0), offTo = new Array(links.length).fill(0);
+    for (const [k, list] of groups) {
+      if (list.length < 2) continue;
+      const [file, side] = k.split('|');
+      const b = boards[file];
+      const edge = side === 'l' || side === 'r' ? Math.min(b.h, 600) : b.w;
+      const gap = Math.min(28, edge * 0.7 / list.length);
+      list.sort((a, c) => a.end - c.end);
+      list.forEach((e, j) => {
+        const off = (j - (list.length - 1) / 2) * gap;
+        if (links[e.i].from === file && routes[e.i].from === side) offFrom[e.i] = off; else offTo[e.i] = off;
+      });
+    }
+    return { routes, offFrom, offTo };
+  }
+
+  function arrowGeometry(lnk, route, of, ot, boards, all) {
     const fb = boards[lnk.from], tb = boards[lnk.to];
     let sx, sy, tx, ty, cx1, cy1, cx2, cy2;
-    if (tb.x >= fb.x + fb.w) {
-      // Forward: right edge -> left edge
-      sx = fb.x + fb.w; sy = fb.y + fb.h / 2;
-      tx = tb.x;        ty = tb.y + tb.h / 2;
+    if (route.kind === 'fwd') {
+      // Right edge -> left edge, at the middle of the shorter board so tall boards keep arrows near their top
+      const mid = Math.min(fb.h, tb.h) / 2;
+      sx = fb.x + fb.w; sy = fb.y + mid + of;
+      tx = tb.x;        ty = tb.y + mid + ot;
       const off = Math.max(24, Math.abs(tx - sx) * 0.4);
       cx1 = sx + off; cy1 = sy; cx2 = tx - off; cy2 = ty;
-    } else if (tb.y >= fb.y + fb.h || tb.y + tb.h <= fb.y) {
-      // Vertical: bottom edge -> top edge (or top -> bottom when the target is above)
-      const down = tb.y >= fb.y + fb.h;
-      sx = fb.x + fb.w / 2; sy = down ? fb.y + fb.h : fb.y;
-      tx = tb.x + tb.w / 2; ty = down ? tb.y : tb.y + tb.h;
+    } else if (route.kind === 'down' || route.kind === 'up') {
+      const down = route.kind === 'down';
+      sx = fb.x + fb.w / 2 + of; sy = down ? fb.y + fb.h : fb.y;
+      tx = tb.x + tb.w / 2 + ot; ty = down ? tb.y : tb.y + tb.h;
       const off = Math.max(24, Math.abs(ty - sy) * 0.4) * (down ? 1 : -1);
       cx1 = sx; cy1 = sy + off; cx2 = tx; cy2 = ty - off;
     } else {
-      // Backward on the same row: leave the bottom edge, pass below every board in between, enter the bottom edge
-      sx = fb.x + fb.w / 2; sy = fb.y + fb.h;
-      tx = tb.x + tb.w / 2; ty = tb.y + tb.h;
+      // Over (forward past boards in between) or under (backward): leave and enter the same edge,
+      // clearing every board in between by 60px
+      const over = route.kind === 'over';
+      sx = fb.x + fb.w / 2 + of; sy = over ? fb.y : fb.y + fb.h;
+      tx = tb.x + tb.w / 2 + ot; ty = over ? tb.y : tb.y + tb.h;
       const left = Math.min(fb.x, tb.x), right = Math.max(fb.x + fb.w, tb.x + tb.w);
-      let low = Math.max(sy, ty);
+      const top = Math.min(fb.y, tb.y), bottom = Math.max(fb.y + fb.h, tb.y + tb.h);
+      let edge = over ? Math.min(sy, ty) : Math.max(sy, ty);
       for (const b of all) {
-        if (b.x < right && b.x + b.w > left) low = Math.max(low, b.y + b.h);
+        if (b.x < right && b.x + b.w > left && b.y < bottom && b.y + b.h > top) {
+          edge = over ? Math.min(edge, b.y) : Math.max(edge, b.y + b.h);
+        }
       }
-      low += 60;
-      // A cubic with both control points at y=c bottoms out at 0.25*start + 0.75*c
-      const c = (low - 0.25 * Math.max(sy, ty)) / 0.75;
+      edge += over ? -60 : 60;
+      // A cubic with both control points at y=c reaches 0.25*start + 0.75*c at its extreme
+      const near = over ? Math.min(sy, ty) : Math.max(sy, ty);
+      const c = (edge - 0.25 * near) / 0.75;
       cx1 = sx; cy1 = c; cx2 = tx; cy2 = c;
     }
     return { d: `M${sx},${sy} C${cx1},${cy1} ${cx2},${cy2} ${tx},${ty}`,
@@ -1553,14 +1615,15 @@
     arrowSvg.setAttribute('viewBox', `${x1} ${y1} ${x2 - x1} ${y2 - y1}`);
     const defs = document.createElementNS(NS, 'defs');
     defs.innerHTML =
-      '<marker id="ah" markerWidth="8" markerHeight="6" refX="7" refY="3" ' +
+      '<marker id="ah" markerWidth="6" markerHeight="5" refX="5" refY="2.5" ' +
       'orient="auto" markerUnits="strokeWidth">' +
-      '<path d="M0,0 L0,6 L8,3 z" fill="#ffb547"/></marker>';
+      '<path d="M0,0 L0,5 L6,2.5 z" fill="#ffb547"/></marker>';
     arrowSvg.appendChild(defs);
 
-    for (const lnk of links) {
-      if (!boards[lnk.from] || !boards[lnk.to]) continue;
-      const g = arrowGeometry(lnk, boards, all);
+    const drawn = links.filter(l => boards[l.from] && boards[l.to]);
+    const ports = arrowPorts(drawn, boards, all);
+    drawn.forEach((lnk, i) => {
+      const g = arrowGeometry(lnk, ports.routes[i], ports.offFrom[i], ports.offTo[i], boards, all);
       const path = document.createElementNS(NS, 'path');
       path.setAttribute('d', g.d);
       path.setAttribute('stroke', '#ffb547');
@@ -1586,16 +1649,17 @@
         arrowSvg.appendChild(txt);
       }
       arrowEls.push({ lnk, path, text: txt });
-    }
+    });
   }
 
   // While dragging, only the arrows that touch the dragged board move
   function updateArrowsFor(file) {
     if (!showArrows || !arrowEls.length) return;
     const boards = canvasData.boards, all = Object.values(boards);
-    for (const a of arrowEls) {
+    const ports = arrowPorts(arrowEls.map(a => a.lnk), boards, all);
+    for (const [i, a] of arrowEls.entries()) {
       if (a.lnk.from !== file && a.lnk.to !== file) continue;
-      const g = arrowGeometry(a.lnk, boards, all);
+      const g = arrowGeometry(a.lnk, ports.routes[i], ports.offFrom[i], ports.offTo[i], boards, all);
       a.path.setAttribute('d', g.d);
       if (a.text) { a.text.setAttribute('x', g.mx); a.text.setAttribute('y', g.my - 6); }
     }
