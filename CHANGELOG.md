@@ -16,6 +16,8 @@ All notable changes to mockup-canvas are listed here. The format follows
 
 ### Fixed
 
+- Flow arrows are easier to follow. Boards on different rows are joined bottom to top instead of by a long diagonal through the rows in between. A forward arrow that would pass through the boards between its ends goes over the row. Arrows that share one edge of a board are spread out instead of drawn on top of each other.
+- Arrows stay visible when zoomed out: lines keep at least about 1 px on screen, and labels are hidden once they would be too small to read.
 - `canvas check` and `canvas impl` on a section look for implementation files in the project again. They looked one folder too low, so every recorded file of a moved idea was reported as not found.
 - A Chrome start over pipes that times out (a cold start on a busy machine) now fails instead of starting a `--remote-debugging-port` Chrome, which outlived a `kill -9` of the server (#16). A Chrome that cannot use pipes at all still falls back to the port.
 - Copy for AI and `canvas pins` quote a note on one line: runs of whitespace become one space, and backslashes and double quotes are escaped (#16).
